@@ -6120,11 +6120,12 @@ function App() {
           background: "linear-gradient(135deg, #4f46e5, #7c3aed)",
           color: "#fff", fontWeight: 700, fontSize: 15, cursor: "pointer", fontFamily: "inherit",
         }}>{showSummary ? "Hide Summary" : "End Session →"}</button>
-        {showSummary && (
-          <button onClick={handleNewSession} style={{
+        {selectedStudent && (
+          <button onClick={() => { setShowSummary(true); sendToDoc(false); }} disabled={!!(docStatus && docStatus.ok === null)} style={{
             flex: 1, padding: "13px", borderRadius: 12, border: "none",
-            background: "#0f172a", color: "#fff", fontWeight: 700, fontSize: 15, cursor: "pointer", fontFamily: "inherit",
-          }}>New Session</button>
+            background: session.sentToDoc ? "#22c55e" : docStatus && docStatus.sid === selectedStudent.id && docStatus.ok === false ? "#ef4444" : "#0ea5e9",
+            color: "#fff", fontWeight: 700, fontSize: 15, cursor: "pointer", fontFamily: "inherit",
+          }}>{docStatus && docStatus.ok === null && docStatus.sid === selectedStudent.id ? "Sending…" : session.sentToDoc ? "✓ In Doc" : docStatus && docStatus.sid === selectedStudent.id && docStatus.ok === false ? "⚠️ Didn't send" : selectedStudent.docId ? "📄 Send to Doc" : "📄 Link Doc"}</button>
         )}
       </div>
     </div>
