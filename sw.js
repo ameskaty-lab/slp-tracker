@@ -1,4 +1,4 @@
-const CACHE_NAME = "slp-tracker-v78";
+const CACHE_NAME = "slp-tracker-v79";
 const URLS_TO_CACHE = [
   "./",
   "./index.html",

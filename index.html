@@ -11,6 +11,7 @@
 <meta name="theme-color" content="#4f46e5" />
 <link rel="apple-touch-icon" href="icon.png" />
 <style>
+@keyframes slpspin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body { margin: 0; font-family: -apple-system, 'DM Sans', 'Nunito', system-ui, sans-serif; background: #f8fafc; }
   button { -webkit-appearance: none; touch-action: manipulation; }
@@ -69,6 +70,10 @@ const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"; // only asked for w
 const GTOKEN_KEY = "slp_gtoken";
 const GPENDING_KEY = "slp_gauth_pending";
 const GACCT_OK_KEY = "slp_gacct_ok"; // set once a Doc was reached with the chosen account
+const SYNC_NAME = "SLP Tracker sync (don't delete).json";
+const SYNC_ON = "slp_sync_on", SYNC_FILE = "slp_sync_file", SYNC_VER = "slp_sync_ver", SYNC_DIRTY = "slp_sync_dirty", SYNC_AT = "slp_sync_at";
+function lsGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
+function lsSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 
 function docIdFrom(link) {
   const m = String(link || "").match(/\/document\/d\/([a-zA-Z0-9_-]{20,})/) || String(link || "").match(/^([a-zA-Z0-9_-]{30,})$/);
@@ -4454,6 +4459,14 @@ function App() {
   // Countdown checker: any goal in any open session whose time is up rings the alarm.
   const storeRef = useRef(store);
   storeRef.current = store;
+  // ---- Sync between devices through a file in Google Drive ----
+  const syncSkipRef = useRef(false);
+  const syncBusyRef = useRef(false);
+  const syncAgainRef = useRef(null);
+  const syncTimerRef = useRef(null);
+  const lastPayloadRef = useRef(null);
+  const [syncState, setSyncState] = useState(() => ({ on: lsGet(SYNC_ON) === "1", status: "", at: Number(lsGet(SYNC_AT)) || 0, msg: "" }));
+  const [syncToast, setSyncToast] = useState(null);
   const [ringing, setRinging] = useState(null);
   useEffect(() => {
     const t = setInterval(() => {
@@ -4784,8 +4797,10 @@ function App() {
       const schedule = {};
       Object.keys(prev.schedule || {}).forEach(d => { schedule[d] = (prev.schedule[d] || []).filter(x => x !== id); });
       const dayOverride = prev.dayOverride ? { ...prev.dayOverride, ids: prev.dayOverride.ids.filter(x => x !== id) } : null;
+      const gone = prev.roster.find(s => s.id === id);
       return {
         ...prev,
+        deletedNames: gone ? { ...(prev.deletedNames || {}), [gone.name.trim().toLowerCase()]: Date.now() } : (prev.deletedNames || {}),
         roster: prev.roster.filter(s => s.id !== id),
         selectedId: prev.selectedId === id ? "quick" : prev.selectedId,
         sessions,
@@ -4836,21 +4851,37 @@ function App() {
     if (!w) window.location.href = url;
   };
 
-  const shareRoster = async () => {
-    const payload = JSON.stringify({
+  // The roster code (used for Share and for Google Drive sync), built from a store snapshot.
+  const rosterPayloadOf = (st) => {
+    const roster = st.roster || [], matLib = st.matLib || [], store = st;
+    const ids = new Set(roster.map(s => s.id));
+    const wd = new Date().getDay(), k = todayKey();
+    const wk = weekPlanOf(st);
+    const usual = ((st.schedule || {})[wd] || []).filter(id => ids.has(id));
+    const legacy = !(wd >= 1 && wd <= 5) && !!(st.dayOverride && st.dayOverride.date === k);
+    const todayIds = ((wd >= 1 && wd <= 5) ? (wk.days[wd] || []) : legacy ? st.dayOverride.ids : usual).filter(id => ids.has(id));
+    const overrideActive = legacy || ((wd >= 1 && wd <= 5) && JSON.stringify(todayIds) !== JSON.stringify(usual));
+    const doneIds = (st.dayDone && st.dayDone.date === k ? st.dayDone.ids : []).filter(id => ids.has(id));
+    const nm = (id) => (roster.find(s => s.id === id) || {}).name;
+    return JSON.stringify({
       slpRoster: 1,
+      deleted: st.deletedNames || {},
       students: roster.map(s => ({ name: s.name, goals: s.goals || [], history: s.history || [], building: s.building || "", owed: owedOf(s), archived: s.archived || [], docId: s.docId || "", updateDocId: s.updateDocId || "", firstName: s.firstName || "", pron: s.pron || "", perMonth: s.perMonth || 0, goalsAt: s.goalsAt || 0, restoredAt: s.restoredAt || "", assessments: s.assessments || [], motivators: s.motivators || [], notes: s.notes || "", notesHi: !!s.notesHi })),
       archivedStudents: (store.archivedStudents || []).map(s => ({ name: s.name, goals: s.goals || [], history: s.history || [], building: s.building || "", owed: owedOf(s), archived: s.archived || [], docId: s.docId || "", updateDocId: s.updateDocId || "", firstName: s.firstName || "", pron: s.pron || "", perMonth: s.perMonth || 0, archivedAt: s.archivedAt || "" })),
       matLib,
       assessTemplates: store.assessTemplates || [],
       week: store.weekPlan && store.weekPlan.start === mondayKey() ? {
         start: store.weekPlan.start, updatedAt: store.weekPlan.updatedAt || 0,
-        days: Object.fromEntries(WEEKDAYS.map(w => [w.d, (store.weekPlan.days[w.d] || []).map(id => (roster.find(s => s.id === id) || {}).name).filter(Boolean)])),
-        missed: (store.weekPlan.missed || []).map(m => ({ name: (roster.find(s => s.id === m.id) || {}).name, day: m.day })).filter(m => m.name),
+        days: Object.fromEntries(WEEKDAYS.map(w => [w.d, (store.weekPlan.days[w.d] || []).map(nm).filter(Boolean)])),
+        missed: (store.weekPlan.missed || []).map(m => ({ name: nm(m.id), day: m.day, reason: m.reason || "" })).filter(m => m.name),
+        marks: Object.fromEntries(Object.entries(store.weekPlan.marks || {}).map(([key, v]) => { const [d, id] = key.split(":"); return [`${d}:${nm(id) || ""}`, v]; }).filter(([key]) => !key.endsWith(":"))),
       } : null,
-      today: (overrideActive || doneIds.length) ? { date: todayKey(), changed: overrideActive, names: todayIds.map(id => (roster.find(s => s.id === id) || {}).name).filter(Boolean), done: doneIds.map(id => (roster.find(s => s.id === id) || {}).name).filter(Boolean) } : null,
-      schedule: Object.fromEntries(WEEKDAYS.map(({ d }) => [d, ((store.schedule || {})[d] || []).map(id => (roster.find(s => s.id === id) || {}).name).filter(Boolean)])),
+      today: (overrideActive || doneIds.length) ? { date: todayKey(), changed: overrideActive, names: todayIds.map(nm).filter(Boolean), done: doneIds.map(nm).filter(Boolean) } : null,
+      schedule: Object.fromEntries(WEEKDAYS.map(({ d }) => [d, ((store.schedule || {})[d] || []).map(nm).filter(Boolean)])),
     });
+  };
+  const shareRoster = async () => {
+    const payload = rosterPayloadOf(store);
     if (navigator.share) {
       try {
         await navigator.share({ text: payload });
@@ -4867,7 +4898,8 @@ function App() {
     }
   };
 
-  const importRoster = (text) => {
+  const importRoster = (text, opts) => {
+    const store = storeRef.current, roster = store.roster || [], matLib = store.matLib || [];
     try {
       // Tolerate extra text around the JSON (e.g. from a Messages paste)
       const start = text.indexOf("{");
@@ -4918,7 +4950,8 @@ function App() {
         matId: t.matId,
         matTweak: t.matTweak,
       });
-      const incoming = parsed.students.filter(s => s && typeof s.name === "string" && s.name.trim());
+      const deadHere = store.deletedNames || {};
+      const incoming = parsed.students.filter(s => s && typeof s.name === "string" && s.name.trim() && !deadHere[s.name.trim().toLowerCase()]);
       let added = 0, merged = 0, newSessions = 0, linksAdded = 0, settingsChanged = 0;
       const goalsSynced = [];
       const newRoster = [...roster];
@@ -4964,7 +4997,7 @@ function App() {
           });
           updatedTpl = JSON.stringify(templatesFromGoals(localGoals)) !== JSON.stringify(templatesFromGoals(local.goals || []));
           if (updatedTpl) goalsSynced.push(local.id);
-        } else inGoals.forEach(ig => {
+        } else if (inAt === (local.goalsAt || 0)) inGoals.forEach(ig => {
           let match = localGoals.find(lg => lg.tid === ig.tid);
           if (!match && ig.label.trim()) {
             match = localGoals.find(lg => (lg.label || "").trim().toLowerCase() === ig.label.trim().toLowerCase());
@@ -4972,8 +5005,9 @@ function App() {
           if (match) {
             tidMap[ig.tid] = match.tid;
             const mi = localGoals.indexOf(match);
-            localGoals[mi] = { ...ig, tid: match.tid };
-            updatedTpl = true;
+            const nextG = { ...ig, tid: match.tid };
+            if (JSON.stringify(templatesFromGoals([nextG])) !== JSON.stringify(templatesFromGoals([match]))) updatedTpl = true;
+            localGoals[mi] = nextG;
           } else {
             localGoals.push(ig);
             tidMap[ig.tid] = ig.tid;
@@ -5081,11 +5115,13 @@ function App() {
         const idOf = (n) => (newRoster.find(r => r.name.trim().toLowerCase() === String(n).trim().toLowerCase()) || {}).id;
         weekIn = { start: pw.start, updatedAt: Number(pw.updatedAt) || 0,
           days: Object.fromEntries(WEEKDAYS.map(w => [w.d, ((pw.days || {})[w.d] || []).map(idOf).filter(Boolean)])),
-          missed: (pw.missed || []).map(m => ({ id: idOf(m.name), day: m.day })).filter(m => m.id) };
+          missed: (pw.missed || []).map(m => ({ id: idOf(m.name), day: m.day, reason: m.reason || "" })).filter(m => m.id),
+          marks: Object.fromEntries(Object.entries(pw.marks || {}).map(([key, v]) => { const i = key.indexOf(":"); const id = idOf(key.slice(i + 1)); return id ? [`${key.slice(0, i)}:${id}`, v] : null; }).filter(Boolean)) };
       }
       if (added === 0 && merged === 0 && libAdded === 0 && schedFilled === 0 && linksAdded === 0 && settingsChanged === 0 && archAdded === 0 && !todayPlan && archMoved === 0 && restoredHere === 0 && inTpl.length === 0 && !weekIn) {
         return { ok: false, text: "Nothing new in that code (already in sync?)" };
       }
+      if (opts && opts.sync) syncSkipRef.current = true;
       setStore(prev => {
         const sessions = { ...prev.sessions };
         goalsSynced.forEach(id => {
@@ -5301,7 +5337,7 @@ function App() {
   const markSent = (sid) => setStore(prev => (prev.sessions[sid] ? { ...prev, sessions: { ...prev.sessions, [sid]: { ...prev.sessions[sid], sentToDoc: true } } } : prev));
   const runDocJob = async (job) => {
     const token = getGToken();
-    if (!token) { startGoogleSignIn(job, job.kind === "copyAssess" ? DRIVE_SCOPE : undefined); return; }
+    if (!token) { startGoogleSignIn(job, (job.kind === "copyAssess" || lsGet(SYNC_ON) === "1") ? DRIVE_SCOPE : undefined); return; }
     if (job.kind === "copyAssess" && !hasGScope("auth/drive")) { startGoogleSignIn(job, DRIVE_SCOPE); return; }
     if (job.kind === "copyAssess") {
       setDocStatus({ sid: job.sid, ok: null, msg: `Making ${job.copyName}…` });
@@ -5377,6 +5413,104 @@ function App() {
         : "Couldn't reach Google — check your connection and try again. Your note is still here." });
     }
   };
+  const syncNow = async (push) => {
+    if (syncBusyRef.current) { syncAgainRef.current = (syncAgainRef.current === "push" || push) ? "push" : "pull"; return; }
+    const token = getGToken();
+    if (!token || !hasGScope("auth/drive")) { setSyncState(x => ({ ...x, status: "signin" })); return; }
+    syncBusyRef.current = true;
+    setSyncState(x => ({ ...x, status: "busy" }));
+    const api = "https://www.googleapis.com/drive/v3/files";
+    const meta = async (id) => { try { const m = await gfetch(`${api}/${id}?fields=id,version,trashed`, token); return m && !m.trashed ? m : null; } catch (e) { if (e.code === 404) return null; throw e; } };
+    const pull = async (fid) => {
+      const r = await fetch(`${api}/${fid}?alt=media`, { headers: { Authorization: "Bearer " + token } });
+      if (r.status === 401) { clearGToken(); const e = new Error("signin"); e.code = 401; throw e; }
+      if (!r.ok) { const e = new Error("http " + r.status); e.code = r.status; throw e; }
+      return importRoster(await r.text(), { sync: true });
+    };
+    try {
+      let fid = lsGet(SYNC_FILE), m = fid ? await meta(fid) : null;
+      if (!m) {
+        const q = encodeURIComponent(`name='${SYNC_NAME}' and trashed=false`);
+        const l = await gfetch(`${api}?q=${q}&orderBy=modifiedTime%20desc&fields=files(id,version)`, token);
+        m = (l.files || [])[0] || null;
+      }
+      fid = m ? m.id : "";
+      let changed = false;
+      if (m && String(m.version) !== lsGet(SYNC_VER)) {
+        const res = await pull(fid);
+        changed = !!(res && res.ok);
+        lsSet(SYNC_VER, String(m.version));
+      }
+      if (push || lsGet(SYNC_DIRTY) === "1" || !fid) {
+        await new Promise(r => setTimeout(r, changed ? 500 : 0)); // let merged changes land first
+        if (fid) { // someone else saved in the meantime? merge that first
+          const m2 = await meta(fid);
+          if (m2 && String(m2.version) !== lsGet(SYNC_VER)) { const r2 = await pull(fid); changed = changed || !!(r2 && r2.ok); lsSet(SYNC_VER, String(m2.version)); await new Promise(r => setTimeout(r, 500)); }
+        }
+        const body = rosterPayloadOf(storeRef.current);
+        let r;
+        if (fid) {
+          r = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${fid}?uploadType=media&fields=id,version`, { method: "PATCH", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body });
+        } else {
+          const bd = "slpsync" + Date.now();
+          r = await fetch(`https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,version`, { method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": `multipart/related; boundary=${bd}` },
+            body: `--${bd}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: SYNC_NAME, mimeType: "application/json", description: "Keeps SLP Tracker the same on your phone and iPad. Don't delete." })}\r\n--${bd}\r\nContent-Type: application/json\r\n\r\n${body}\r\n--${bd}--` });
+        }
+        if (r.status === 401) { clearGToken(); const e = new Error("signin"); e.code = 401; throw e; }
+        if (!r.ok) { const e = new Error("http " + r.status); e.code = r.status; try { const j = await r.json(); e.reason = (((j.error || {}).errors || [])[0] || {}).reason || ""; e.detail = (j.error || {}).message || ""; } catch {} throw e; }
+        const j = await r.json();
+        fid = j.id; lsSet(SYNC_VER, String(j.version)); lsSet(SYNC_DIRTY, "0");
+        lastPayloadRef.current = body;
+      }
+      lsSet(SYNC_FILE, fid); lsSet(SYNC_ON, "1");
+      const at = Date.now(); lsSet(SYNC_AT, String(at));
+      setSyncState({ on: true, status: "ok", at, msg: "" });
+      if (changed) { setSyncToast("✓ Synced — updated from your other device"); setTimeout(() => setSyncToast(null), 3500); }
+    } catch (e) {
+      const msg = e.code === 401 ? "" : (e.reason === "accessNotConfigured" || /has not been used|is disabled/i.test(e.detail || "")) ? "The Google Drive API isn't turned on for this app yet." : e.code === 403 ? "Google said no (403). Tap to sign in again." : "Couldn't reach Google Drive. Will try again.";
+      setSyncState(x => ({ ...x, status: e.code === 401 || e.code === 403 ? "signin" : "error", msg }));
+    } finally {
+      syncBusyRef.current = false;
+      const again = syncAgainRef.current; syncAgainRef.current = null;
+      if (again) setTimeout(() => syncNow(again === "push"), 200);
+    }
+  };
+  const startSync = () => {
+    if (getGToken() && hasGScope("auth/drive")) { lsSet(SYNC_ON, "1"); setSyncState(x => ({ ...x, on: true })); syncNow(true); }
+    else startGoogleSignIn({ kind: "sync" }, DRIVE_SCOPE);
+  };
+  // Any change on this device → save it to Drive a few seconds later (if signed in).
+  const syncFirstRef = useRef(true);
+  useEffect(() => {
+    if (syncFirstRef.current) { syncFirstRef.current = false; return; }
+    if (syncSkipRef.current) { syncSkipRef.current = false; lastPayloadRef.current = rosterPayloadOf(store); return; }
+    if (lsGet(SYNC_ON) !== "1") return;
+    clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = setTimeout(() => {
+      const p = rosterPayloadOf(storeRef.current);
+      if (p === lastPayloadRef.current) return;
+      lsSet(SYNC_DIRTY, "1");
+      if (hasGScope("auth/drive")) syncNow(true); else setSyncState(x => ({ ...x, status: "signin" }));
+    }, 3000);
+  }, [store]);
+  // Check for changes from the other device when the app opens, comes back to the front, and every minute.
+  useEffect(() => {
+    const tick = () => {
+      if (document.visibilityState !== "visible" || lsGet(SYNC_ON) !== "1") return;
+      if (gAuth && gAuth.pending && gAuth.pending.kind === "sync") return;
+      if (hasGScope("auth/drive")) syncNow(false); else setSyncState(x => ({ ...x, status: "signin" }));
+    };
+    tick();
+    const iv = setInterval(tick, 60000);
+    document.addEventListener("visibilitychange", tick);
+    return () => { clearInterval(iv); document.removeEventListener("visibilitychange", tick); };
+  }, []);
+  const markSeen = (id, on) => setStore(prev => {
+    const k = todayKey();
+    const ids = prev.dayDone && prev.dayDone.date === k ? prev.dayDone.ids : [];
+    return { ...prev, dayDone: { date: k, ids: on ? (ids.includes(id) ? ids : [...ids, id]) : ids.filter(x => x !== id) } };
+  });
+
   // After coming back from Google sign-in, finish what was started.
   useEffect(() => {
     if (!gAuth) return;
@@ -5385,6 +5519,7 @@ function App() {
       setDocStatus({ sid: gAuth.pending && gAuth.pending.sid, ok: false, msg: gAuth.error === "access_denied" ? "Google sign-in didn't go through. Tap Send again and choose your herridge account." : "Google sign-in didn't finish. Try Send to Doc again." });
       return;
     }
+    if (gAuth.pending && gAuth.pending.kind === "sync") { lsSet(SYNC_ON, "1"); rememberGAccount(); setSyncState(x => ({ ...x, on: true })); syncNow(true); return; }
     if (gAuth.pending && gAuth.pending.kind) {
       if ((gAuth.pending.kind === "note" || gAuth.pending.kind === "copyAssess") && gAuth.pending.sid) selectStudent(gAuth.pending.sid);
       if (gAuth.pending.kind === "loadMonthly" || gAuth.pending.kind === "update") { setPlanTab("updates"); setShowPlan(true); }
@@ -5393,6 +5528,7 @@ function App() {
   }, []);
   const sendToDoc = (force) => {
     if (!selectedStudent) return;
+    if (parentNote.trim()) copyParentNote();
     if (!selectedStudent.docId) { setLinkingDoc({ sid: selectedStudent.id, then: "note" }); return; }
     if (session.sentToDoc && !force) { setConfirmResend(true); return; }
     runDocJob({ kind: "note", sid: selectedStudent.id, name: selectedStudent.name, docId: selectedStudent.docId, text: buildSummaryPlainText() });
@@ -5630,11 +5766,7 @@ function App() {
           roster={roster}
           week={week}
           setWeek={setWeek}
-          onMarkSeen={(id, on) => setStore(prev => {
-            const k = todayKey();
-            const ids = prev.dayDone && prev.dayDone.date === k ? prev.dayDone.ids : [];
-            return { ...prev, dayDone: { date: k, ids: on ? (ids.includes(id) ? ids : [...ids, id]) : ids.filter(x => x !== id) } };
-          })}
+          onMarkSeen={markSeen}
           onMarkDay={(id, day, cur, next, dateKey) => setStore(prev => {
             const w = weekPlanOf(prev);
             const marks = { ...(w.marks || {}) };
@@ -5691,6 +5823,9 @@ function App() {
           <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: 2, opacity: 0.75, textTransform: "uppercase", flex: 1 }}>
             Session Tracker
           </div>
+          <button onClick={startSync} title={syncState.on ? (syncState.at ? `Synced ${new Date(syncState.at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "Sync") : "Sync with your other devices"}
+            style={{ ...headerIcon(false), ...(syncState.on && syncState.status === "signin" ? { background: "#fbbf24", color: "#1e293b" } : syncState.status === "error" ? { background: "#f87171" } : {}) }}>
+            <span style={{ display: "inline-block", animation: syncState.status === "busy" ? "slpspin 1s linear infinite" : "none" }}>🔄</span></button>
           {selectedId !== "quick" && <button onClick={openHistory} title="Session history" style={headerIcon(false)}>🕘</button>}
           <button onClick={() => { setCompactView(v => !v); setExpandedId(null); }} title="Compact view" style={headerIcon(compactView)}>☰</button>
           <button onClick={() => setShowBank(true)} title="Goal bank" style={headerIcon(false)}>📚</button>
@@ -5708,6 +5843,19 @@ function App() {
         </div>
       </div>
 
+      {syncState.on && (syncState.status === "signin" || syncState.status === "error") && (
+        <button onClick={startSync} style={{
+          display: "block", width: "calc(100% - 32px)", margin: "12px 16px 0", padding: "13px 14px", borderRadius: 12,
+          border: "2px solid #f59e0b", background: "#fef3c7", color: "#78350f", fontWeight: 800, fontSize: 15,
+          cursor: "pointer", fontFamily: "inherit", textAlign: "left", boxShadow: "0 3px 10px rgba(245,158,11,0.25)",
+        }}>🔄 Tap to sync with your other device
+          <div style={{ fontSize: 12, fontWeight: 600, marginTop: 2 }}>{syncState.msg || "Pulls in sessions and changes from your phone/iPad and saves yours."}{syncState.at ? ` Last synced ${new Date(syncState.at).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}.` : ""}</div>
+        </button>
+      )}
+      {syncToast && (
+        <div onClick={() => setSyncToast(null)} style={{ position: "fixed", top: "calc(12px + env(safe-area-inset-top))", left: 16, right: 16, maxWidth: 448, margin: "0 auto", zIndex: 1600,
+          background: "#16a34a", color: "#fff", borderRadius: 12, padding: "11px 14px", fontSize: 13, fontWeight: 700, boxShadow: "0 6px 20px rgba(0,0,0,0.2)" }}>{syncToast}</div>
+      )}
       <StudentBar
         roster={roster}
         todayStudents={todayStudents}
@@ -5812,6 +5960,10 @@ function App() {
                     flex: 1, padding: "9px 4px", borderRadius: 10, cursor: "pointer", fontFamily: "inherit", fontWeight: 700, fontSize: 13,
                     border: "2px solid #e2e8f0", background: "#fff", color: "#64748b",
                   }}>🩺 I missed</button>
+                  <button onClick={() => markSeen(selectedStudent.id, !doneIds.includes(selectedStudent.id))} title="Session was done on another device" style={{
+                    flex: 1, padding: "9px 4px", borderRadius: 10, cursor: "pointer", fontFamily: "inherit", fontWeight: 700, fontSize: 13,
+                    border: `2px solid ${doneIds.includes(selectedStudent.id) ? "#16a34a" : "#bbf7d0"}`, background: doneIds.includes(selectedStudent.id) ? "#16a34a" : "#fff", color: doneIds.includes(selectedStudent.id) ? "#fff" : "#16a34a",
+                  }}>{doneIds.includes(selectedStudent.id) ? "✓ Done" : "✓ Done elsewhere"}</button>
                 </>
               )}
               <button onClick={() => { if (!isAbsent) setMakeupOpen(v => !v); }} disabled={isAbsent} style={{
