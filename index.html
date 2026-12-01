@@ -848,6 +848,97 @@ function goalHasData(g) {
     + (g.biteRuns || []).length + (g.biteCount || 0) > 0;
 }
 
+// ---- One-time: match each student's goals to their progress report ----
+// The goal list lives in a JSON file in the user's own Google Drive (PR_FILE_NAME), never in this app's code.
+const PR_FILE_NAME = "SLP Tracker goal update - do not share.json";
+// Goals not on the report are archived (kept with their data; "Bring back" in the month-end review restores them).
+const prKey = (x) => String(x || "").trim().toLowerCase();
+function prSpecFor(data, name) {
+  if (!data || !data.students) return null;
+  const hit = Object.keys(data.students).find(n => prKey(n) === prKey(name));
+  return hit ? data.students[hit] : null;
+}
+function prGoalsPlan(roster, data) {
+  const out = [];
+  (roster || []).forEach(s => {
+    const sp = prSpecFor(data, s.name);
+    if (!sp) return;
+    const goals = s.goals || [];
+    const keepBy = {};
+    (sp.keep || []).forEach(k => { keepBy[prKey(k.label)] = k; });
+    (sp.add || []).forEach(a => { if (!keepBy[prKey(a.label)]) keepBy[prKey(a.label)] = { label: a.label, fullGoal: null }; });
+    const keep = [], archive = [], add = [], textChanged = [];
+    goals.forEach(g => {
+      const k = keepBy[prKey(g.label)];
+      if (!k) { archive.push(g); return; }
+      keep.push(g);
+      if (k.fullGoal && (g.fullGoal || "").trim() !== k.fullGoal.trim()) textChanged.push(g.label);
+    });
+    const have = new Set(goals.map(g => prKey(g.label)));
+    (sp.add || []).forEach(a => { if (!have.has(prKey(a.label))) add.push(a); });
+    const missing = (sp.keep || []).filter(k => !have.has(prKey(k.label))).map(k => k.label);
+    const official = keep.filter(g => g.status === "new" || g.status === "screening").map(g => g.label);
+    const notes = (sp.keep || []).filter(k => k.note && have.has(prKey(k.label))).map(k => `${k.label}: ${k.note}`);
+    const changes = archive.length + add.length + textChanged.length + official.length;
+    out.push({ id: s.id, name: s.name, keep, archive, add, textChanged, official, missing, notes, changes });
+  });
+  return out;
+}
+function prGoalFromSpec(a) {
+  const ng = newGoal();
+  ng.label = a.label;
+  ng.fullGoal = a.fullGoal || "";
+  const p = parseGoalText(ng.fullGoal);
+  delete p.items; delete p.oneTry;
+  if (p.type === undefined) delete p.type;
+  Object.assign(ng, p);
+  if (a.set) Object.assign(ng, a.set); // corrections where the wording reads the wrong way (e.g., "in the last 5 minutes")
+  if (ng.timerDuration) ng.timerRemaining = ng.timerDuration;
+  if (ng.support) ng.usedSupport = ng.support;
+  return ng;
+}
+function prApplyGoals(prev, data, reasonText) {
+  const k = todayKey();
+  const plan = prGoalsPlan(prev.roster, data);
+  const sessions = { ...(prev.sessions || {}) };
+  const result = { archived: 0, added: 0, students: 0, held: [] };
+  const roster = (prev.roster || []).map(s => {
+    const p = plan.find(x => x.id === s.id);
+    if (!p || p.changes === 0) return s;
+    const sp = prSpecFor(data, s.name);
+    const keepBy = {};
+    (sp.keep || []).forEach(kk => { keepBy[prKey(kk.label)] = kk; });
+    (sp.add || []).forEach(a => { if (!keepBy[prKey(a.label)]) keepBy[prKey(a.label)] = { label: a.label, fullGoal: null }; });
+    const sess = sessions[s.id];
+    const sessByTid = {};
+    ((sess && sess.goals) || []).forEach(g => { sessByTid[g.tid] = g; });
+    const kept = [], archived = [...(s.archived || [])];
+    (s.goals || []).forEach(g => {
+      const kk = keepBy[prKey(g.label)];
+      if (kk) {
+        kept.push({ ...g, ...(kk.fullGoal ? { fullGoal: kk.fullGoal } : {}),
+          ...((g.status === "new" || g.status === "screening") ? { status: "", prevStatus: "", replacesTid: "" } : {}) });
+        return;
+      }
+      // Data taken in a session that's still open: leave that goal for now so nothing is lost.
+      const sg = sessByTid[g.tid];
+      if (sg && goalHasData(sg)) { kept.push(g); result.held.push(`${s.name}: ${g.label}`); return; }
+      result.archived++;
+      if (archived.some(a => a.tid === g.tid)) return; // already in the archive (e.g., brought back by a sync), so just take it off the list
+      archived.push(isEnding(g) ? { ...g, closedAt: k }
+        : { ...g, status: "ending", outcome: "archived", reason: reasonText, changedAt: k, prevStatus: g.status || "", closedAt: k });
+    });
+    const have = new Set(kept.map(g => prKey(g.label)));
+    const added = (sp.add || []).filter(a => !have.has(prKey(a.label))).map(prGoalFromSpec);
+    result.added += added.length;
+    result.students++;
+    const goals = templatesFromGoals([...kept, ...added]);
+    if (sess) sessions[s.id] = { ...sess, goals: syncSessionGoals(sess.goals || [], goals) };
+    return { ...s, goals, archived, goalsAt: Date.now() };
+  });
+  return { store: { ...prev, roster, sessions }, result };
+}
+
 function pctWithPrompts(c, p, t) {
   return `${c}/${t} — ${Math.round((c / t) * 100)}% independent, ${Math.round(((c + p) / t) * 100)}% with prompts`;
 }
@@ -1532,6 +1623,64 @@ function DayGroups({ ids, roster, onMoveGroup, renderStudent, onSkipGroup }) {
 }
 
 // Month-end review: one student's pending goal changes, apply them, copy the new month list, archive.
+// One-time screen: shows, student by student, what matching to the progress reports will change, then applies it.
+function PrGoalsModal({ plan, data, onApply, onClose, done }) {
+  const changed = plan.filter(p => p.changes > 0);
+  const [open, setOpen] = useState(null);
+  const tot = changed.reduce((a, p) => ({ a: a.a + p.archive.length, m: a.m + p.archive.filter(isEnding).length, n: a.n + p.add.length }), { a: 0, m: 0, n: 0 });
+  const chip = (txt, bg, fg) => <span style={{ fontSize: 11, fontWeight: 700, background: bg, color: fg, borderRadius: 999, padding: "2px 7px", marginLeft: 4 }}>{txt}</span>;
+  const line = (txt, color, key) => <div key={key} style={{ fontSize: 13, color, padding: "2px 0", lineHeight: 1.4 }}>{txt}</div>;
+  return (
+    <div style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,0.45)", zIndex: 1500, display: "flex", alignItems: "flex-end", justifyContent: "center" }} onClick={onClose}>
+      <div onClick={e => e.stopPropagation()} style={{ background: "#f8fafc", width: "100%", maxWidth: 480, maxHeight: "88vh", overflowY: "auto", borderRadius: "18px 18px 0 0", padding: "16px 16px calc(16px + env(safe-area-inset-bottom))" }}>
+        <div style={{ fontSize: 18, fontWeight: 800, color: "#1e293b" }}>Match goals to {data.title}</div>
+        {done ? (
+          <div style={{ marginTop: 10 }}>
+            <div style={{ fontSize: 15, color: "#15803d", fontWeight: 700 }}>✓ Done. {done.archived} goal{done.archived === 1 ? "" : "s"} archived, {done.added} added, across {done.students} student{done.students === 1 ? "" : "s"}.</div>
+            <div style={{ fontSize: 13, color: "#475569", marginTop: 6, lineHeight: 1.45 }}>No session data was deleted. Archived goals are under "Archived goals" in each student's month-end review, with a "Bring back" button.</div>
+            {done.held.length > 0 && <div style={{ fontSize: 13, color: "#b45309", marginTop: 6 }}>Left for now because today's open session has data on them: {done.held.join(", ")}. Open this again after the session is saved.</div>}
+            <button onClick={onClose} style={{ width: "100%", marginTop: 14, padding: 12, borderRadius: 12, border: "none", background: "#4f46e5", color: "#fff", fontWeight: 800, fontSize: 15, fontFamily: "inherit" }}>Close</button>
+          </div>
+        ) : (
+          <>
+            <div style={{ fontSize: 13, color: "#475569", margin: "6px 0 10px", lineHeight: 1.45 }}>
+              Each student keeps only the goals on their progress report. {tot.a} goals get archived ({tot.m} of them you had already marked achieved, discontinued or similar). Their data stays, and you can bring any back. {tot.n} report goals get added. Tap a name to see the details.
+            </div>
+            {changed.map(p => (
+              <div key={p.id} style={{ background: "#fff", border: "1.5px solid #e2e8f0", borderRadius: 12, padding: "9px 11px", marginBottom: 8 }}>
+                <button onClick={() => setOpen(open === p.id ? null : p.id)} style={{ display: "flex", alignItems: "center", width: "100%", background: "none", border: "none", padding: 0, fontFamily: "inherit", cursor: "pointer", textAlign: "left" }}>
+                  <span style={{ flex: 1, fontSize: 15, fontWeight: 800, color: "#1e293b" }}>{open === p.id ? "▾" : "▸"} {p.name}</span>
+                  {p.archive.length > 0 && chip(`${p.archive.length} archive`, "#f1f5f9", "#475569")}
+                  {p.add.length > 0 && chip(`${p.add.length} add`, "#dcfce7", "#15803d")}
+                  {p.archive.length + p.add.length === 0 && chip("wording", "#eef2ff", "#4f46e5")}
+                </button>
+                {open === p.id && (
+                  <div style={{ marginTop: 6 }}>
+                    {p.keep.map(g => line(`✓ Keep — ${g.label}${p.textChanged.includes(g.label) ? " (report wording saved)" : ""}${p.official.includes(g.label) ? " (made official)" : ""}`, "#334155", "k" + g.tid))}
+                    {p.add.map(a => line(`＋ Add — ${a.label}`, "#15803d", "a" + a.label))}
+                    {p.archive.map(g => line(`↓ Archive — ${g.label}${isEnding(g) && OUTCOME_LABEL[g.outcome] ? ` (you marked: ${OUTCOME_LABEL[g.outcome]})` : ""}`, "#64748b", "r" + g.tid))}
+                    {p.notes.map(n => line(`Note: ${n}`, "#b45309", "n" + n))}
+                    {p.missing.map(m => line(`Couldn't find "${m}" in the app, so it's not added.`, "#b91c1c", "m" + m))}
+                  </div>
+                )}
+              </div>
+            ))}
+            {Object.entries(data.leaveAlone || {}).length > 0 && (
+              <div style={{ fontSize: 12, color: "#64748b", margin: "4px 2px 0", lineHeight: 1.45 }}>
+                Not changed: {Object.entries(data.leaveAlone).map(([n, why]) => `${n} (${why})`).join(" ")}
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 8, marginTop: 14 }}>
+              <button onClick={onClose} style={{ flex: 1, padding: 12, borderRadius: 12, border: "1.5px solid #cbd5e1", background: "#fff", color: "#475569", fontWeight: 700, fontSize: 15, fontFamily: "inherit" }}>Not now</button>
+              <button onClick={onApply} style={{ flex: 2, padding: 12, borderRadius: 12, border: "none", background: "#4f46e5", color: "#fff", fontWeight: 800, fontSize: 15, fontFamily: "inherit" }}>Apply to all</button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function GoalReview({ student, onApply, onRestore, onDeleteArchived, monthDate, onSendMonth }) {
   const [copied, setCopied] = useState(false);
   const [showArch, setShowArch] = useState(false);
@@ -4467,6 +4616,12 @@ function App() {
   const lastPayloadRef = useRef(null);
   const [syncState, setSyncState] = useState(() => ({ on: lsGet(SYNC_ON) === "1", status: "", at: Number(lsGet(SYNC_AT)) || 0, msg: "" }));
   const [syncToast, setSyncToast] = useState(null);
+  // Progress report goal match: goal list read from Drive, review screen, result, and "Not now" for this visit.
+  const [prData, setPrData] = useState(null);
+  const [prPlanOpen, setPrPlanOpen] = useState(false);
+  const [prDone, setPrDone] = useState(null);
+  const [prHidden, setPrHidden] = useState(false);
+  const prPlan = prData ? prGoalsPlan(store.roster, prData) : [];
   const [ringing, setRinging] = useState(null);
   useEffect(() => {
     const t = setInterval(() => {
@@ -5502,6 +5657,27 @@ function App() {
       if (again) setTimeout(() => syncNow(again === "push"), 200);
     }
   };
+  // Look for a goal update file in Drive (once it loads, it stays for this visit).
+  useEffect(() => {
+    if (prData) return;
+    const token = getGToken();
+    if (!token || !hasGScope("auth/drive")) return;
+    let gone = false;
+    (async () => {
+      try {
+        const api = "https://www.googleapis.com/drive/v3/files";
+        const q = encodeURIComponent(`name='${PR_FILE_NAME}' and trashed=false`);
+        const l = await gfetch(`${api}?q=${q}&orderBy=modifiedTime%20desc&fields=files(id)`, token);
+        const f = (l.files || [])[0];
+        if (!f) return;
+        const r = await fetch(`${api}/${f.id}?alt=media`, { headers: { Authorization: "Bearer " + token } });
+        if (!r.ok) return;
+        const j = await r.json();
+        if (!gone && j && j.title && j.students && typeof j.students === "object") setPrData(j);
+      } catch {}
+    })();
+    return () => { gone = true; };
+  }, [syncState.at, syncState.on]);
   const startSync = () => {
     if (getGToken() && hasGScope("auth/drive")) { lsSet(SYNC_ON, "1"); setSyncState(x => ({ ...x, on: true })); syncNow(true); }
     else startGoogleSignIn({ kind: "sync" }, DRIVE_SCOPE);
@@ -5877,6 +6053,20 @@ function App() {
           cursor: "pointer", fontFamily: "inherit", textAlign: "left", boxShadow: "0 3px 10px rgba(245,158,11,0.25)",
         }}>🔄 Tap to sync with your other device
           <div style={{ fontSize: 12, fontWeight: 600, marginTop: 2 }}>{syncState.msg || "Pulls in sessions and changes from your phone/iPad and saves yours."}{syncState.at ? ` Last synced ${new Date(syncState.at).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}.` : ""}</div>
+        </button>
+      )}
+      {prPlanOpen || prDone ? (
+        <PrGoalsModal plan={prPlan} data={prData} done={prDone}
+          onApply={() => { const why = `Not on ${prData.title.replace(/s$/, "")}`; setPrDone(prApplyGoals(store, prData, why).result); setStore(prev => prApplyGoals(prev, prData, why).store); setPrPlanOpen(false); }}
+          onClose={() => { setPrPlanOpen(false); setPrDone(null); setPrHidden(true); }} />
+      ) : null}
+      {!prHidden && prPlan.some(p => p.changes > 0) && (
+        <button onClick={() => setPrPlanOpen(true)} style={{
+          display: "block", width: "calc(100% - 32px)", margin: "12px 16px 0", padding: "13px 14px", borderRadius: 12,
+          border: "2px solid #818cf8", background: "#eef2ff", color: "#3730a3", fontWeight: 800, fontSize: 15,
+          cursor: "pointer", fontFamily: "inherit", textAlign: "left",
+        }}>📋 Match goals to {prData.title}
+          <div style={{ fontSize: 12, fontWeight: 600, marginTop: 2 }}>Keeps only each student's report goals. Old goals are archived, not deleted. Tap to review first.</div>
         </button>
       )}
       {syncToast && (
