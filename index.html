@@ -70,7 +70,7 @@ const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"; // only asked for w
 const GTOKEN_KEY = "slp_gtoken";
 const GPENDING_KEY = "slp_gauth_pending";
 const GACCT_OK_KEY = "slp_gacct_ok"; // set once a Doc was reached with the chosen account
-const SYNC_NAME = "SLP Tracker sync (don't delete).json";
+const SYNC_NAME = "SLP Tracker sync - do not delete.json";
 const SYNC_ON = "slp_sync_on", SYNC_FILE = "slp_sync_file", SYNC_VER = "slp_sync_ver", SYNC_DIRTY = "slp_sync_dirty", SYNC_AT = "slp_sync_at";
 function lsGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function lsSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
@@ -4928,6 +4928,33 @@ function App() {
         setStore(prev => ({ ...prev, roster: newRoster }));
         return { ok: true, text: `✓ ${[linked ? `Linked ${linked} notes Doc${linked === 1 ? "" : "s"}` : "", ulinked ? `Linked ${ulinked} parent update Doc${ulinked === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ") || "Nothing new to link (already linked)"}${bset ? `, set ${bset} building${bset === 1 ? "" : "s"}` : ""}${kept ? ` (${kept} already had a different Doc — left as is)` : ""}${missing.length ? `. Not in your roster: ${missing.join(", ")}` : ""}` };
       }
+      // Makeups code: { slpMakeups: 1, add: [{ name, dates }], buildings: [{ building, except, dates }] }
+      if (parsed.slpMakeups === 1) {
+        const low = (x) => String(x || "").trim().toLowerCase();
+        const okDate = (d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d);
+        const want = {}; const notFound = [];
+        (parsed.add || []).forEach(a => {
+          const st = roster.find(r => low(r.name) === low(a.name));
+          if (!st) { notFound.push(a.name); return; }
+          want[st.id] = [...(want[st.id] || []), ...(a.dates || []).filter(okDate)];
+        });
+        (parsed.buildings || []).forEach(bq => {
+          const skip = (bq.except || []).map(low);
+          const kids = roster.filter(r => low(r.building).includes(low(bq.building)) && !skip.includes(low(r.name)));
+          if (!kids.length) notFound.push(`building "${bq.building}"`);
+          kids.forEach(st => { want[st.id] = [...(want[st.id] || []), ...(bq.dates || []).filter(okDate)]; });
+        });
+        let added = 0; const who = [];
+        const newRoster = roster.map(st => {
+          if (!want[st.id]) return st;
+          const before = owedOf(st);
+          const owed = want[st.id].reduce((l, d) => addOwedDate(l, d), before);
+          if (owed.length !== before.length) { added += owed.length - before.length; who.push(st.name); }
+          return { ...st, owed };
+        });
+        if (added) setStore(prev => ({ ...prev, roster: prev.roster.map(st => newRoster.find(n => n.id === st.id) || st) }));
+        return { ok: true, text: `${added ? `✓ Added ${added} makeup${added === 1 ? "" : "s"} for ${who.join(", ")}` : "Nothing new — those makeups were already there"}${notFound.length ? `. Not found: ${notFound.join(", ")}` : ""}` };
+      }
       if (parsed.slpRoster !== 1 || !Array.isArray(parsed.students)) throw new Error();
       const cleanGoal = (t) => normalizeGoalFields({
         tid: typeof t.tid === "string" ? t.tid : null,
@@ -5430,7 +5457,7 @@ function App() {
     try {
       let fid = lsGet(SYNC_FILE), m = fid ? await meta(fid) : null;
       if (!m) {
-        const q = encodeURIComponent(`name='${SYNC_NAME}' and trashed=false`);
+        const q = encodeURIComponent(`name='${SYNC_NAME.replace(/'/g, "\\'")}' and trashed=false`);
         const l = await gfetch(`${api}?q=${q}&orderBy=modifiedTime%20desc&fields=files(id,version)`, token);
         m = (l.files || [])[0] || null;
       }
@@ -5467,7 +5494,7 @@ function App() {
       setSyncState({ on: true, status: "ok", at, msg: "" });
       if (changed) { setSyncToast("✓ Synced — updated from your other device"); setTimeout(() => setSyncToast(null), 3500); }
     } catch (e) {
-      const msg = e.code === 401 ? "" : (e.reason === "accessNotConfigured" || /has not been used|is disabled/i.test(e.detail || "")) ? "The Google Drive API isn't turned on for this app yet." : e.code === 403 ? "Google said no (403). Tap to sign in again." : "Couldn't reach Google Drive. Will try again.";
+      const msg = e.code === 401 ? "" : (e.reason === "accessNotConfigured" || /has not been used|is disabled/i.test(e.detail || "")) ? "The Google Drive API isn't turned on for this app yet." : e.code === 403 ? "Google said no (403). Tap to sign in again." : `Couldn't reach Google Drive${e.code ? ` (${e.code}${e.reason ? ": " + e.reason : ""})` : e.message ? ` (${String(e.message).slice(0, 60)})` : ""}. Tap to try again.`;
       setSyncState(x => ({ ...x, status: e.code === 401 || e.code === 403 ? "signin" : "error", msg }));
     } finally {
       syncBusyRef.current = false;
