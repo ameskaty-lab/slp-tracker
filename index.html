@@ -5516,7 +5516,17 @@ function App() {
   };
 
   // ---- Send to Google Doc ----
-  const markSent = (sid) => setStore(prev => (prev.sessions[sid] ? { ...prev, sessions: { ...prev.sessions, [sid]: { ...prev.sessions[sid], sentToDoc: true } } } : prev));
+  const markSent = (sid) => setStore(prev => {
+    const cur = prev.sessions[sid];
+    if (!cur) return prev;
+    // The BCBA note went into the Doc with this session — clear it so it isn't repeated next time.
+    const usedBcba = !!cur.bcbaInclude;
+    return {
+      ...prev,
+      roster: usedBcba ? prev.roster.map(s => (s.id === sid ? { ...s, bcba: "" } : s)) : prev.roster,
+      sessions: { ...prev.sessions, [sid]: { ...cur, sentToDoc: true, bcbaInclude: false } },
+    };
+  });
   const runDocJob = async (job) => {
     const token = getGToken();
     if (!token) { startGoogleSignIn(job, (job.kind === "copyAssess" || lsGet(SYNC_ON) === "1") ? DRIVE_SCOPE : undefined); return; }
@@ -6371,7 +6381,7 @@ function App() {
         {selectedStudent && (
           <div style={{ marginBottom: 16 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-              <span style={{ ...sectionLabel, flex: 1 }}>🤝 BCBA collab — stays until you change it</span>
+              <span style={{ ...sectionLabel, flex: 1 }}>🤝 BCBA collab — clears after it's sent to the Doc</span>
               <button onClick={() => setBcbaInclude(!session.bcbaInclude)} style={{
                 display: "flex", alignItems: "center", gap: 6, background: "none", border: "none",
                 cursor: "pointer", fontFamily: "inherit", padding: 0,
