@@ -72,6 +72,8 @@ const GPENDING_KEY = "slp_gauth_pending";
 const GACCT_OK_KEY = "slp_gacct_ok"; // set once a Doc was reached with the chosen account
 const SYNC_NAME = "SLP Tracker sync - do not delete.json";
 const SYNC_ON = "slp_sync_on", SYNC_FILE = "slp_sync_file", SYNC_VER = "slp_sync_ver", SYNC_DIRTY = "slp_sync_dirty", SYNC_AT = "slp_sync_at";
+// Absences tapped "Out" on the Morning brief dashboard arrive as small files in this Drive folder.
+const INBOX_FOLDER = "SLP Tracker inbox", INBOX_DONE = "slp_inbox_done";
 function lsGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
 function lsSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 
@@ -5605,6 +5607,51 @@ function App() {
         : "Couldn't reach Google — check your connection and try again. Your note is still here." });
     }
   };
+  // Read absences sent from the Morning brief dashboard and add them to each kid's owed makeups.
+  const inboxBusyRef = useRef(false);
+  const checkInbox = async () => {
+    if (inboxBusyRef.current) return;
+    const token = getGToken();
+    if (!token || !hasGScope("auth/drive")) return;
+    inboxBusyRef.current = true;
+    try {
+      const api = "https://www.googleapis.com/drive/v3/files";
+      const fq = encodeURIComponent(`name='${INBOX_FOLDER}' and mimeType='application/vnd.google-apps.folder' and trashed=false`);
+      const fl = await gfetch(`${api}?q=${fq}&fields=files(id)`, token);
+      const folder = ((fl && fl.files) || [])[0];
+      if (!folder) return;
+      const since = new Date(Date.now() - 30 * 864e5).toISOString();
+      const q = encodeURIComponent(`'${folder.id}' in parents and trashed=false and createdTime > '${since}'`);
+      const l = await gfetch(`${api}?q=${q}&orderBy=createdTime&pageSize=200&fields=files(id,createdTime)`, token);
+      const files = (l && l.files) || [];
+      const first = lsGet(INBOX_DONE) === null;
+      let done = []; try { done = JSON.parse(lsGet(INBOX_DONE) || "[]"); } catch {}
+      // On a device's first check, only take absences from the last day; older ones already reached the roster through sync.
+      const fresh = files.filter(f => !done.includes(f.id) && (!first || Date.parse(f.createdTime) > Date.now() - 864e5));
+      const items = [];
+      for (const f of fresh) {
+        try {
+          const r = await fetch(`${api}/${f.id}?alt=media`, { headers: { Authorization: "Bearer " + token } });
+          if (r.ok) { const j = JSON.parse(await r.text()); if (j && j.slpInbox === 1) items.push(j); }
+        } catch {}
+      }
+      const keep = new Set(files.map(f => f.id));
+      lsSet(INBOX_DONE, JSON.stringify([...done.filter(id => keep.has(id)), ...files.filter(f => !done.includes(f.id)).map(f => f.id)]));
+      if (!items.length) return;
+      const okDate = (d) => typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d);
+      const low = (x) => String(x || "").trim().toLowerCase();
+      setStore(prev => ({ ...prev, roster: prev.roster.map(st => {
+        let owed = owedOf(st);
+        items.filter(it => low(it.name) === low(st.name) && okDate(it.date)).forEach(it => {
+          if (it.kind === "absent") owed = addOwedDate(owed, it.date);
+          else if (it.kind === "undo") owed = owed.filter(d => d !== it.date);
+        });
+        return owed === owedOf(st) ? st : { ...st, owed };
+      }) }));
+      const names = items.filter(it => it.kind === "absent").map(it => it.name);
+      if (names.length) { setSyncToast(`✓ From your dashboard: makeup${names.length === 1 ? "" : "s"} owed for ${names.join(", ")}`); setTimeout(() => setSyncToast(null), 4000); }
+    } catch {} finally { inboxBusyRef.current = false; }
+  };
   const syncNow = async (push) => {
     if (syncBusyRef.current) { syncAgainRef.current = (syncAgainRef.current === "push" || push) ? "push" : "pull"; return; }
     const token = getGToken();
@@ -5711,7 +5758,7 @@ function App() {
     const tick = () => {
       if (document.visibilityState !== "visible" || lsGet(SYNC_ON) !== "1") return;
       if (gAuth && gAuth.pending && gAuth.pending.kind === "sync") return;
-      if (hasGScope("auth/drive")) syncNow(false); else setSyncState(x => ({ ...x, status: "signin" }));
+      if (hasGScope("auth/drive")) { syncNow(false); checkInbox(); } else setSyncState(x => ({ ...x, status: "signin" }));
     };
     tick();
     const iv = setInterval(tick, 60000);
